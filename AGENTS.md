@@ -115,12 +115,14 @@ scribe roundtrip in.odt out.odt
 ### Ask AI
 
 - `F4` (and `Tools → Ask AI…`) asks a free-form question about the active **selection** when one exists, otherwise about the **current chapter**. `Tab` in the prompt toggles selection/chapter when a selection exists.
-- The answer is a **temporary read-only buffer in the editor area**, toggled with `F6`. It is not an `Editor`, not an ODT document, and is never saved or auto-inserted. Do not turn it into an editable document session.
-- Keep `ask`, `ask_job`, and `ask_view` separate from the `ai_panel` check state. `F6` must work while a request is pending. A new question replaces the old answer; opening another file, switching to notes, or clearing the document session must call `clear_ai_answer`.
+- The answer is a **temporary read-only conversation buffer in the editor area**, toggled with `F6`. It is not an `Editor`, not an ODT document, and is never saved or auto-inserted. Do not turn it into an editable document session.
+- Keep `ask`, `ask_job`, and `ask_view` separate from the `ai_panel` check state. `F6` must work while a request is pending. A new question from the document replaces the old conversation; opening another file, switching to notes, or clearing the document session must call `clear_ai_answer`.
+- Follow-ups: pressing `F4` while viewing a **ready** answer opens a follow-up prompt instead of starting over. Follow-ups append to the same conversation and are sent with the same stored source snapshot plus all previous question/answer turns. `F4` while an answer is pending does not open a prompt; a failed turn must be retried with `R` before following up.
 - The request runs on the existing AI worker pattern (`AiEvent::AskDone`) and is ignored when its job id no longer matches `ask_job`.
-- `R` retries from the stored `AskAnswer.source` snapshot, not from the current cursor, so a retry asks the same question about the same passage.
-- The ask prompt in `src/ai.rs` is plain text and must not be turned into the JSON copy-editor prompt. It answers questions and must not rewrite prose unless explicitly asked.
-- While `ask_view` is active, editing keys, search, and the menu are disabled; only scrolling, `R`, `Esc`/`F6`, and the global redraw/help/config keys run. `F6` and `F4` are handled before the answer-view handler.
+- `R` retries the last turn using the stored `AskAnswer.source` snapshot and the earlier completed turns, not from the current cursor, so a retry asks the same question about the same passage and conversation.
+- The ask prompt in `src/ai.rs` is plain text and must not be turned into the JSON copy-editor prompt. It answers questions and must not rewrite prose unless explicitly asked. Follow-up chat messages must keep the original source prompt as the first user message, then prior assistant/user turns, then the follow-up question.
+- Answer selection: the answer view has its own cursor (drawn block, themed `cursor_bg`/`cursor_fg`) and logical-line selection, not an `Editor`. `Ctrl+Space` starts/finalizes a mark, cursor movement extends it, `Ctrl+C` copies the selected text into the app-internal `ClipText` (never the system clipboard), and `Esc` clears the selection before a second `Esc`/`F6` closes the view. Wrapped display rows must map back to logical lines so soft wraps do not become paragraph breaks or lose spaces on copy. Like the editor, moving after a finalized mark clears the selection.
+- While `ask_view` is active, editing keys, search, and the menu are disabled; cursor movement/selection, copy, scrolling, `R`, `Esc`/`F6`, and the global redraw/help/config keys run. `F6` and `F4` are handled before the answer-view handler.
 
 ### Spelling check (Hunspell)
 

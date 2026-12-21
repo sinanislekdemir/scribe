@@ -269,8 +269,17 @@ The primary languages are Turkish and English. Answer in the language of the que
 
 Return plain text only, not JSON."#;
 
+/// One completed question/answer turn from an Ask AI conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskExchange {
+    pub question: String,
+    pub answer: String,
+}
+
 /// Ask one free-form question about a selected passage or the current chapter.
-/// The answer is returned as plain text and is never applied to the document.
+/// `history` holds completed previous turns; when it is non-empty, `question`
+/// is a follow-up in the same conversation. The answer is returned as plain
+/// text and is never applied to the document.
 pub fn ask(
     cfg: &AiConfig,
     question: &str,
@@ -278,28 +287,61 @@ pub fn ask(
     book_title: &str,
     chapter_title: &str,
     text: &str,
+    history: &[AskExchange],
 ) -> Result<String> {
     let mut cfg = cfg.clone();
     cfg.json_mode = false;
-    let user = build_ask_prompt(
+    let chat = build_ask_chat(
         question,
         scope,
         book_title,
         chapter_title,
         text,
         &cfg.language,
+        history,
     );
-    let messages = [
-        Message {
-            role: "system",
-            content: ASK_SYSTEM_PROMPT,
-        },
-        Message {
-            role: "user",
-            content: &user,
-        },
-    ];
+    let messages: Vec<Message<'_>> = chat
+        .iter()
+        .map(|(role, content)| Message { role, content })
+        .collect();
     request_chat(&cfg, &messages, 2048).map(|answer| answer.trim().to_string())
+}
+
+fn build_ask_chat(
+    question: &str,
+    scope: &str,
+    book_title: &str,
+    chapter_title: &str,
+    text: &str,
+    language: &str,
+    history: &[AskExchange],
+) -> Vec<(String, String)> {
+    let mut messages = Vec::new();
+    messages.push(("system".to_string(), ASK_SYSTEM_PROMPT.to_string()));
+    let first_question = history
+        .first()
+        .map(|exchange| exchange.question.as_str())
+        .unwrap_or(question);
+    messages.push((
+        "user".to_string(),
+        build_ask_prompt(
+            first_question,
+            scope,
+            book_title,
+            chapter_title,
+            text,
+            language,
+        ),
+    ));
+    if let Some((first, rest)) = history.split_first() {
+        messages.push(("assistant".to_string(), first.answer.clone()));
+        for exchange in rest {
+            messages.push(("user".to_string(), exchange.question.clone()));
+            messages.push(("assistant".to_string(), exchange.answer.clone()));
+        }
+        messages.push(("user".to_string(), question.to_string()));
+    }
+    messages
 }
 
 fn build_ask_prompt(
@@ -686,6 +728,40 @@ mod tests {
         assert!(prompt.contains("He shifted into fourth"));
         assert!(prompt.contains("Question: Can he really drive that car?"));
         assert!(!prompt.contains("Return only the JSON"));
+    }
+
+    #[test]
+    fn follow_up_chat_keeps_previous_question_and_answer() {
+        let history = vec![AskExchange {
+            question: "Can he really drive that car?".to_string(),
+            answer: "Probably not at that speed.".to_string(),
+        }];
+        let chat = build_ask_chat(
+            "Why not?",
+            "the selected passage",
+            "My Book",
+            "3. The Garage",
+            "He shifted into fourth.",
+            "en",
+            &history,
+        );
+        assert_eq!(chat.len(), 4);
+        assert_eq!(chat[0].0, "system");
+        assert_eq!(chat[1].0, "user");
+        assert!(
+            chat[1]
+                .1
+                .contains("Question: Can he really drive that car?")
+        );
+        assert!(chat[1].1.contains("He shifted into fourth."));
+        assert_eq!(
+            chat[2],
+            (
+                "assistant".to_string(),
+                "Probably not at that speed.".to_string()
+            )
+        );
+        assert_eq!(chat[3], ("user".to_string(), "Why not?".to_string()));
     }
 
     #[test]

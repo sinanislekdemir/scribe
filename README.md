@@ -33,8 +33,9 @@ Built for a narrow document shape:
 - a notes sidecar document (`.notes.odt`) toggled with `F7`
 - built-in case-insensitive find (`F3`) with no replace
 - local spelling check with Hunspell (`F5`) and a suggestions drawer
-- ask AI about a selection or chapter (`F4`) and read the answer in a temporary
-  buffer toggled with `F6`
+- ask AI about a selection or chapter (`F4`), ask follow-up questions in the
+  same conversation, and read or copy from the answer in a temporary buffer
+  toggled with `F6`
 
 The TUI is intentionally small: one chapter at a time, a centered 120-column text area, terminal-sized pages, total word/char/page counts, and autosave. When the cursor crosses the bottom of the page, the view scrolls forward by 75%, keeping the last 25% of the previous page visible for context.
 
@@ -156,7 +157,7 @@ scribe --version
 | `F7` | Switch to/from the notes sidecar (creates it on first use) |
 | `F5` | Spelling check for the current chapter (opens the suggestions panel) |
 | `F8` | AI writing check for the current chapter (opens the suggestions panel) |
-| `F4` | Ask AI a question about the selection or current chapter |
+| `F4` | Ask AI about the selection or current chapter (follow-up in the answer view) |
 | `F6` | Show/hide the temporary AI answer buffer |
 | `F3` | Find in the active document; press again for the next match |
 | `Ctrl+,` / `Alt+,` | Open the configuration panel (AI settings and theme) |
@@ -443,28 +444,43 @@ current chapter. With a selection, press `Tab` in the prompt to switch between
 `selection` and `chapter`. The prompt is a single line: `Enter` sends it and
 `Esc` cancels.
 
-The answer appears in a temporary read-only buffer in the editor area. It is
-not part of the document, is never saved, and cannot be edited. Press `F6` (or
-`Tools → AI answer`) to switch between the answer and the document at any time,
-including while the answer is still being written. In the answer buffer:
+The answer appears in a temporary read-only conversation buffer in the editor
+area. It is not part of the document, is never saved, and cannot be edited.
+Press `F6` (or `Tools → AI answer`) to switch between the answer and the
+document at any time, including while the answer is still being written. In the
+answer view:
 
 | Key | Action |
 |---|---|
-| `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Scroll the answer |
-| `R` | Ask the same question again |
-| `Esc` / `F6` | Back to the document |
-| `F4` | Ask a new question |
+| `←` / `→`, `↑` / `↓` | Move the cursor through the answer |
+| `PgUp` / `PgDn`, `Home` / `End` | Move by page or to line start/end |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the start/end of the answer |
+| `Ctrl+Space` | Set/end the mark; moving extends the selection |
+| `Ctrl+C` | Copy the selected answer text to scribe's internal clipboard |
+| `R` | Retry the last question using the same stored passage |
+| `F4` | Ask a follow-up in the same conversation |
+| `Esc` | Clear the selection, or return to the document |
+| `F6` | Show/hide the answer |
 
-A new question replaces the old answer; switching files or to the notes
-sidecar clears the temporary buffer. The question and the selected passage (or
-chapter) are sent to the same endpoint as the writing check. The answer is
-advisory only: scribe never changes the text from it. The status bar shows
-`AI answer F6` when an answer is waiting in the background and `AI ANSWER` while
-you are viewing it.
+Press `F4` while viewing a ready answer to ask a follow-up. The follow-up is
+sent with the original passage/chapter snapshot, the first question, and all
+earlier questions and answers, so the model keeps the conversation context.
+The answer view shows each `Q:`/`A:` turn in order. `Esc` first clears an active
+selection and a second `Esc` returns to the document. `Ctrl+C` uses scribe's
+internal clipboard (never the system clipboard), so you can switch back with
+`F6`, place the cursor in the document, and paste with `Ctrl+V`; copied lines
+become paragraph breaks.
 
-Privacy: the current chapter or selected passage, plus your question, is sent to
-the configured endpoint. Local Ollama keeps it on the machine;
-DeepSeek/OpenAI receive it over HTTPS.
+Asking a new question from the document replaces the old conversation;
+switching files or to the notes sidecar clears the temporary buffer. The
+question, conversation history, and selected passage (or chapter) are sent to
+the same endpoint as the writing check. The answer is advisory only: scribe
+never changes the text from it. The status bar shows `AI answer F6` when an
+answer is waiting in the background and `AI ANSWER` while you are viewing it.
+
+Privacy: the current chapter or selected passage, plus your questions and the
+conversation history, is sent to the configured endpoint. Local Ollama keeps it
+on the machine; DeepSeek/OpenAI receive it over HTTPS.
 
 ## File locking
 

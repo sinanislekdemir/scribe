@@ -62,6 +62,16 @@ impl ClipText {
     pub fn is_empty(&self) -> bool {
         self.paragraphs.is_empty()
     }
+
+    /// Plain text copied outside the editor, for example from the AI answer
+    /// view. Each newline becomes a paragraph break.
+    pub fn from_plain_text(text: &str) -> Self {
+        let paragraphs = text
+            .split('\n')
+            .map(|line| line.chars().map(StyledChar::plain).collect())
+            .collect();
+        Self { paragraphs }
+    }
 }
 
 #[derive(Clone)]
@@ -1736,6 +1746,19 @@ mod tests {
 
     fn chars(s: &str) -> Vec<StyledChar> {
         s.chars().map(StyledChar::plain).collect()
+    }
+
+    #[test]
+    fn plain_clip_text_preserves_line_breaks_as_paragraphs() {
+        let clip = ClipText::from_plain_text("one two\nthree");
+        assert_eq!(clip.paragraphs.len(), 2);
+        assert_eq!(clip.char_count(), 12);
+        let text: Vec<String> = clip
+            .paragraphs
+            .iter()
+            .map(|chars| chars.iter().map(|c| c.ch).collect())
+            .collect();
+        assert_eq!(text, vec!["one two".to_string(), "three".to_string()]);
     }
 
     #[test]

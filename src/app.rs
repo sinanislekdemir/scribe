@@ -114,6 +114,7 @@ enum InputKind {
     SaveCopy,
     ConfigField,
     AiQuestion(AskScope),
+    AiFollowUp,
 }
 
 impl Input {
@@ -838,20 +839,97 @@ enum AskStatus {
     Error,
 }
 
-/// A temporary read-only answer buffer. It is never part of the document and
-/// is never saved; `source` is kept only so `R` can retry the same question.
-struct AskAnswer {
+#[derive(Clone, Debug)]
+struct AskTurn {
     question: String,
+    status: AskStatus,
+    answer: String,
+    message: String,
+}
+
+struct AskRequest {
+    question: String,
+    history: Vec<ai::AskExchange>,
+    scope: AskScope,
+    book_title: String,
+    chapter_heading: String,
+    source: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct AskPos {
+    line: usize,
+    col: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AskMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    BufferStart,
+    BufferEnd,
+}
+
+/// A temporary read-only answer conversation. It is never part of the document
+/// and is never saved; `source` is kept only so retries and follow-ups use the
+/// same passage/chapter snapshot as the first question.
+struct AskAnswer {
     scope: AskScope,
     chapter: usize,
     book_title: String,
     chapter_heading: String,
     source: String,
-    status: AskStatus,
-    answer: String,
-    message: String,
     model: String,
     scroll: usize,
+    turns: Vec<AskTurn>,
+    cursor: AskPos,
+    mark: Option<AskPos>,
+    mark_finalized: bool,
+}
+
+impl AskAnswer {
+    fn last_turn(&self) -> Option<&AskTurn> {
+        self.turns.last()
+    }
+
+    fn last_turn_mut(&mut self) -> Option<&mut AskTurn> {
+        self.turns.last_mut()
+    }
+
+    fn status(&self) -> AskStatus {
+        self.last_turn()
+            .map(|turn| turn.status)
+            .unwrap_or(AskStatus::Error)
+    }
+
+    fn selection_bounds(&self) -> Option<(AskPos, AskPos)> {
+        let anchor = self.mark?;
+        if anchor == self.cursor {
+            return None;
+        }
+        if anchor < self.cursor {
+            Some((anchor, self.cursor))
+        } else {
+            Some((self.cursor, anchor))
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        self.selection_bounds().is_some()
+    }
+
+    fn clear_selection(&mut self) -> bool {
+        let had_mark = self.mark.is_some();
+        self.mark = None;
+        self.mark_finalized = false;
+        had_mark
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3978,6 +4056,21 @@ impl App {
     }
 
     fn action_ai_ask(&mut self) {
+        if self.ask_view
+            && let Some(answer) = &self.ask
+        {
+            match answer.status() {
+                AskStatus::Ready => {
+                    self.open_ai_followup();
+                    return;
+                }
+                AskStatus::Pending => {
+                    self.toast("Waiting for the AI answer…");
+                    return;
+                }
+                AskStatus::Error => {}
+            }
+        }
         self.ask_view = false;
         let Some(ed) = &self.editor else {
             return;
@@ -4008,6 +4101,60 @@ impl App {
             "",
         ));
         self.overlay = Overlay::Input;
+    }
+
+    fn open_ai_followup(&mut self) {
+        let Some(answer) = &self.ask else {
+            return;
+        };
+        if answer.last_turn().is_none() {
+            return;
+        }
+        self.selection_menu = None;
+        self.input = Some(Input::new(InputKind::AiFollowUp, "Ask AI follow-up", ""));
+        self.overlay = Overlay::Input;
+    }
+
+    fn load_ask_config(&mut self) -> std::result::Result<ai::AiConfig, String> {
+        match ai::load() {
+            Ok(Some(cfg)) => {
+                let cfg = cfg.effective();
+                if let Err(error) = cfg.validate() {
+                    self.toast("AI configuration error.");
+                    Err(format!("AI config error: {error}"))
+                } else {
+                    Ok(cfg)
+                }
+            }
+            Ok(None) => {
+                self.toast("AI is not configured.");
+                Err("AI is not configured. Run `scribe ai-config`.".to_string())
+            }
+            Err(error) => {
+                self.toast("AI configuration error.");
+                Err(format!("AI config error: {error}"))
+            }
+        }
+    }
+
+    fn launch_ask_request(&mut self, cfg: ai::AiConfig, request: AskRequest) {
+        self.ai_seq = self.ai_seq.wrapping_add(1);
+        let job_id = self.ai_seq;
+        self.ask_job = Some(job_id);
+        let tx = self.ai_tx.clone();
+        std::thread::spawn(move || {
+            let result = ai::ask(
+                &cfg,
+                &request.question,
+                request.scope.phrase(),
+                &request.book_title,
+                &request.chapter_heading,
+                &request.source,
+                &request.history,
+            )
+            .map_err(|error| format!("{error}"));
+            let _ = tx.send(AiEvent::AskDone { job_id, result });
+        });
     }
 
     fn start_ai_ask(&mut self, question: String, scope: AskScope) {
@@ -4052,102 +4199,191 @@ impl App {
         source: String,
     ) {
         let mut answer = AskAnswer {
-            question,
             scope,
             chapter,
-            book_title,
-            chapter_heading,
-            source,
-            status: AskStatus::Pending,
-            answer: String::new(),
-            message: "Asking the AI…".to_string(),
+            book_title: book_title.clone(),
+            chapter_heading: chapter_heading.clone(),
+            source: source.clone(),
             model: String::new(),
             scroll: 0,
+            turns: vec![AskTurn {
+                question: question.clone(),
+                status: AskStatus::Pending,
+                answer: String::new(),
+                message: "Asking the AI…".to_string(),
+            }],
+            cursor: AskPos::default(),
+            mark: None,
+            mark_finalized: false,
         };
 
-        let cfg = match ai::load() {
-            Ok(Some(cfg)) => {
-                let cfg = cfg.effective();
-                if let Err(error) = cfg.validate() {
-                    answer.status = AskStatus::Error;
-                    answer.message = format!("AI config error: {error}");
-                    self.ask = Some(answer);
-                    self.ask_job = None;
-                    self.ask_view = true;
-                    self.overlay = Overlay::None;
-                    self.toast("AI configuration error.");
-                    return;
+        let cfg = self.load_ask_config();
+        match cfg {
+            Ok(cfg) => {
+                answer.model = cfg.model.clone();
+                self.ask = Some(answer);
+                self.ask_job = None;
+                self.ask_view = true;
+                self.overlay = Overlay::None;
+                self.toast("Asking AI…");
+                self.launch_ask_request(
+                    cfg,
+                    AskRequest {
+                        question,
+                        history: Vec::new(),
+                        scope,
+                        book_title,
+                        chapter_heading,
+                        source,
+                    },
+                );
+            }
+            Err(message) => {
+                if let Some(turn) = answer.last_turn_mut() {
+                    turn.status = AskStatus::Error;
+                    turn.message = message;
                 }
-                cfg
-            }
-            Ok(None) => {
-                answer.status = AskStatus::Error;
-                answer.message = "AI is not configured. Run `scribe ai-config`.".to_string();
                 self.ask = Some(answer);
                 self.ask_job = None;
                 self.ask_view = true;
                 self.overlay = Overlay::None;
-                self.toast("AI is not configured.");
-                return;
             }
-            Err(error) => {
-                answer.status = AskStatus::Error;
-                answer.message = format!("AI config error: {error}");
-                self.ask = Some(answer);
-                self.ask_job = None;
-                self.ask_view = true;
-                self.overlay = Overlay::None;
-                self.toast("AI configuration error.");
-                return;
-            }
-        };
+        }
+    }
 
-        answer.model = cfg.model.clone();
-        self.ai_seq = self.ai_seq.wrapping_add(1);
-        let job_id = self.ai_seq;
-        self.ask_job = Some(job_id);
-        let question = answer.question.clone();
-        let book_title = answer.book_title.clone();
-        let chapter_heading = answer.chapter_heading.clone();
-        let source = answer.source.clone();
-        self.ask = Some(answer);
+    fn start_ai_followup(&mut self, question: String) {
+        let snapshot = match &self.ask {
+            Some(answer) if answer.status() == AskStatus::Ready => Some((
+                answer.scope,
+                answer.book_title.clone(),
+                answer.chapter_heading.clone(),
+                answer.source.clone(),
+                ask_history(answer, answer.turns.len()),
+            )),
+            _ => None,
+        };
+        let Some((scope, book_title, chapter_heading, source, history)) = snapshot else {
+            self.toast("Wait for the answer before asking a follow-up.");
+            return;
+        };
+        let result = self.load_ask_config();
+        let mut cfgs = None;
+        if let Some(answer) = &mut self.ask {
+            answer.clear_selection();
+            answer.turns.push(AskTurn {
+                question: question.clone(),
+                status: AskStatus::Pending,
+                answer: String::new(),
+                message: "Asking the AI…".to_string(),
+            });
+            match result {
+                Ok(cfg) => {
+                    answer.model = cfg.model.clone();
+                    cfgs = Some(cfg);
+                }
+                Err(message) => {
+                    if let Some(turn) = answer.last_turn_mut() {
+                        turn.status = AskStatus::Error;
+                        turn.message = message;
+                    }
+                }
+            }
+        }
+        self.ask_job = None;
         self.ask_view = true;
         self.overlay = Overlay::None;
-        self.toast("Asking AI…");
-
-        let tx = self.ai_tx.clone();
-        std::thread::spawn(move || {
-            let result = ai::ask(
-                &cfg,
-                &question,
-                scope.phrase(),
-                &book_title,
-                &chapter_heading,
-                &source,
-            )
-            .map_err(|error| format!("{error}"));
-            let _ = tx.send(AiEvent::AskDone { job_id, result });
-        });
+        self.scroll_ask_to_bottom();
+        self.ask_cursor_to_end();
+        if let Some(cfg) = cfgs {
+            self.toast("Asking AI…");
+            self.launch_ask_request(
+                cfg,
+                AskRequest {
+                    question,
+                    history,
+                    scope,
+                    book_title,
+                    chapter_heading,
+                    source,
+                },
+            );
+        }
     }
 
     fn retry_ai_ask(&mut self) {
-        let Some(answer) = &self.ask else {
+        if self
+            .ask
+            .as_ref()
+            .and_then(AskAnswer::last_turn)
+            .is_some_and(|turn| turn.status == AskStatus::Pending)
+        {
+            self.toast("Still waiting for the AI answer.");
+            return;
+        }
+        let snapshot = match &self.ask {
+            Some(answer) => {
+                let Some(last) = answer.last_turn() else {
+                    return;
+                };
+                Some((
+                    last.question.clone(),
+                    answer.scope,
+                    answer.book_title.clone(),
+                    answer.chapter_heading.clone(),
+                    answer.source.clone(),
+                    ask_history(answer, answer.turns.len().saturating_sub(1)),
+                ))
+            }
+            None => None,
+        };
+        let Some((question, scope, book_title, chapter_heading, source, history)) = snapshot else {
             return;
         };
-        let question = answer.question.clone();
-        let scope = answer.scope;
-        let chapter = answer.chapter;
-        let book_title = answer.book_title.clone();
-        let chapter_heading = answer.chapter_heading.clone();
-        let source = answer.source.clone();
-        self.run_ai_ask(
-            question,
-            scope,
-            chapter,
-            book_title,
-            chapter_heading,
-            source,
-        );
+        let result = self.load_ask_config();
+        let mut cfgs = None;
+        match result {
+            Ok(cfg) => {
+                if let Some(answer) = &mut self.ask {
+                    answer.clear_selection();
+                    answer.model = cfg.model.clone();
+                    if let Some(turn) = answer.last_turn_mut() {
+                        turn.status = AskStatus::Pending;
+                        turn.answer.clear();
+                        turn.message = "Asking the AI…".to_string();
+                    }
+                }
+                cfgs = Some(cfg);
+            }
+            Err(message) => {
+                if let Some(answer) = &mut self.ask {
+                    answer.clear_selection();
+                    if let Some(turn) = answer.last_turn_mut() {
+                        turn.status = AskStatus::Error;
+                        turn.answer.clear();
+                        turn.message = message;
+                    }
+                }
+            }
+        }
+        self.ask_job = None;
+        self.ask_view = true;
+        self.overlay = Overlay::None;
+        self.clamp_ask_cursor();
+        self.ensure_ask_cursor_visible();
+        if let Some(cfg) = cfgs {
+            self.toast("Asking AI…");
+            self.launch_ask_request(
+                cfg,
+                AskRequest {
+                    question,
+                    history,
+                    scope,
+                    book_title,
+                    chapter_heading,
+                    source,
+                },
+            );
+        }
     }
 
     fn toggle_ai_answer(&mut self) {
@@ -4156,6 +4392,9 @@ impl App {
             return;
         }
         self.ask_view = !self.ask_view;
+        if self.ask_view {
+            self.ensure_ask_cursor_visible();
+        }
         self.toast(if self.ask_view {
             "AI answer. F6 returns to the document."
         } else {
@@ -4170,23 +4409,226 @@ impl App {
     }
 
     fn handle_ai_answer_key(&mut self, key: KeyEvent) {
+        if ctrl_space(&key) {
+            self.toggle_ask_mark();
+            return;
+        }
+        if key.code == KeyCode::Char('c') && ctrl(&key) {
+            self.copy_ask_selection();
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
-                self.ask_view = false;
-                self.toast("Back to the document.");
+                let had_selection = self
+                    .ask
+                    .as_mut()
+                    .is_some_and(|answer| answer.clear_selection());
+                if had_selection {
+                    self.toast("Selection cleared.");
+                } else {
+                    self.ask_view = false;
+                    self.toast("Back to the document.");
+                }
             }
-            KeyCode::Up => self.scroll_ai_answer(-1),
-            KeyCode::Down => self.scroll_ai_answer(1),
-            KeyCode::PageUp => self.scroll_ai_answer(-(self.ai_answer_height() as isize)),
-            KeyCode::PageDown => self.scroll_ai_answer(self.ai_answer_height() as isize),
-            KeyCode::Home => self.set_ai_answer_scroll(0),
-            KeyCode::End => {
-                let max = self.ai_answer_max_scroll();
-                self.set_ai_answer_scroll(max);
-            }
+            KeyCode::Left => self.move_ask_cursor(AskMove::Left),
+            KeyCode::Right => self.move_ask_cursor(AskMove::Right),
+            KeyCode::Up => self.move_ask_cursor(AskMove::Up),
+            KeyCode::Down => self.move_ask_cursor(AskMove::Down),
+            KeyCode::PageUp => self.move_ask_cursor(AskMove::PageUp),
+            KeyCode::PageDown => self.move_ask_cursor(AskMove::PageDown),
+            KeyCode::Home if ctrl(&key) => self.move_ask_cursor(AskMove::BufferStart),
+            KeyCode::End if ctrl(&key) => self.move_ask_cursor(AskMove::BufferEnd),
+            KeyCode::Home => self.move_ask_cursor(AskMove::Home),
+            KeyCode::End => self.move_ask_cursor(AskMove::End),
             KeyCode::Char('r') | KeyCode::Char('R') => self.retry_ai_ask(),
             _ => {}
         }
+    }
+
+    fn toggle_ask_mark(&mut self) {
+        let message = {
+            let Some(answer) = &mut self.ask else {
+                return;
+            };
+            if answer.mark.is_none() {
+                answer.mark = Some(answer.cursor);
+                answer.mark_finalized = false;
+                "Mark set. Move to extend, Ctrl+C copies.".to_string()
+            } else if !answer.mark_finalized {
+                if answer.has_selection() {
+                    answer.mark_finalized = true;
+                    let count = ask_selection_text(answer)
+                        .map(|text| text.chars().filter(|c| *c != '\n').count())
+                        .unwrap_or(0);
+                    format!("Selected {count} chars. Ctrl+C copies.")
+                } else {
+                    answer.clear_selection();
+                    "Selection cleared.".to_string()
+                }
+            } else {
+                answer.mark = Some(answer.cursor);
+                answer.mark_finalized = false;
+                "Mark set. Move to extend, Ctrl+C copies.".to_string()
+            }
+        };
+        self.toast(message);
+    }
+
+    fn copy_ask_selection(&mut self) {
+        let Some(text) = self.ask.as_ref().and_then(ask_selection_text) else {
+            self.toast("Mark a range first.");
+            return;
+        };
+        if text.is_empty() {
+            self.toast("Mark a range first.");
+            return;
+        }
+        let clip = ClipText::from_plain_text(&text);
+        let chars = clip.char_count();
+        self.clipboard = Some(clip);
+        self.toast(format!("Copied {chars} chars."));
+    }
+
+    fn move_ask_cursor(&mut self, movement: AskMove) {
+        let width = self.ai_answer_text_width();
+        let height = self.ai_answer_height().max(1);
+        let Some(answer) = &mut self.ask else {
+            return;
+        };
+        if answer.mark_finalized {
+            answer.clear_selection();
+        }
+        let logical = ask_logical_lines(answer);
+        if logical.is_empty() {
+            return;
+        }
+        let lines = ask_buffer_lines(answer, width);
+        if lines.is_empty() {
+            return;
+        }
+        let mut pos = answer.cursor;
+        ask_clamp_pos(&mut pos, &logical);
+        let (row, col) = ask_cursor_display(&lines, pos, width);
+        let mut new_pos = match movement {
+            AskMove::Left => ask_pos_left(&logical, pos),
+            AskMove::Right => ask_pos_right(&logical, pos),
+            AskMove::Up => {
+                if row == 0 {
+                    pos
+                } else {
+                    ask_display_to_pos(&lines, row - 1, col)
+                }
+            }
+            AskMove::Down => {
+                if row + 1 >= lines.len() {
+                    pos
+                } else {
+                    ask_display_to_pos(&lines, row + 1, col)
+                }
+            }
+            AskMove::PageUp => {
+                let target = row.saturating_sub(height);
+                ask_display_to_pos(&lines, target, col)
+            }
+            AskMove::PageDown => {
+                let target = (row + height).min(lines.len() - 1);
+                ask_display_to_pos(&lines, target, col)
+            }
+            AskMove::Home => {
+                let line = &lines[row];
+                AskPos {
+                    line: line.logical,
+                    col: line.start,
+                }
+            }
+            AskMove::End => {
+                let line = &lines[row];
+                AskPos {
+                    line: line.logical,
+                    col: line.end,
+                }
+            }
+            AskMove::BufferStart => AskPos::default(),
+            AskMove::BufferEnd => {
+                let last = logical.len() - 1;
+                AskPos {
+                    line: last,
+                    col: logical[last].text.chars().count(),
+                }
+            }
+        };
+        ask_clamp_pos(&mut new_pos, &logical);
+        let (new_row, _) = ask_cursor_display(&lines, new_pos, width);
+        let max_scroll = lines.len().saturating_sub(height);
+        answer.cursor = new_pos;
+        if new_row < answer.scroll {
+            answer.scroll = new_row;
+        } else if new_row >= answer.scroll + height {
+            answer.scroll = new_row + 1 - height;
+        }
+        answer.scroll = answer.scroll.min(max_scroll);
+    }
+
+    fn clamp_ask_cursor(&mut self) {
+        let Some(answer) = &self.ask else {
+            return;
+        };
+        let logical = ask_logical_lines(answer);
+        let mut pos = answer.cursor;
+        ask_clamp_pos(&mut pos, &logical);
+        if let Some(answer) = &mut self.ask {
+            answer.cursor = pos;
+        }
+    }
+
+    fn ensure_ask_cursor_visible(&mut self) {
+        let width = self.ai_answer_text_width();
+        let height = self.ai_answer_height().max(1);
+        let Some(answer) = &self.ask else {
+            return;
+        };
+        let logical = ask_logical_lines(answer);
+        let lines = ask_buffer_lines(answer, width);
+        if lines.is_empty() {
+            return;
+        }
+        let mut pos = answer.cursor;
+        ask_clamp_pos(&mut pos, &logical);
+        let (row, _) = ask_cursor_display(&lines, pos, width);
+        let max_scroll = lines.len().saturating_sub(height);
+        let Some(answer) = &mut self.ask else {
+            return;
+        };
+        answer.cursor = pos;
+        if row < answer.scroll {
+            answer.scroll = row;
+        } else if row >= answer.scroll + height {
+            answer.scroll = row + 1 - height;
+        }
+        answer.scroll = answer.scroll.min(max_scroll);
+    }
+
+    fn scroll_ask_to_bottom(&mut self) {
+        let max = self.ai_answer_max_scroll();
+        if let Some(answer) = &mut self.ask {
+            answer.scroll = max;
+        }
+    }
+
+    fn ask_cursor_to_end(&mut self) {
+        let Some(answer) = &self.ask else {
+            return;
+        };
+        let logical = ask_logical_lines(answer);
+        let last = logical.len().saturating_sub(1);
+        let col = logical
+            .last()
+            .map(|line| line.text.chars().count())
+            .unwrap_or(0);
+        if let Some(answer) = &mut self.ask {
+            answer.cursor = AskPos { line: last, col };
+        }
+        self.ensure_ask_cursor_visible();
     }
 
     fn ai_answer_text_width(&self) -> usize {
@@ -4207,21 +4649,7 @@ impl App {
         };
         ask_buffer_lines(answer, self.ai_answer_text_width())
             .len()
-            .saturating_sub(self.ai_answer_height())
-    }
-
-    fn scroll_ai_answer(&mut self, delta: isize) {
-        let max = self.ai_answer_max_scroll() as isize;
-        if let Some(answer) = &mut self.ask {
-            answer.scroll = (answer.scroll as isize + delta).clamp(0, max) as usize;
-        }
-    }
-
-    fn set_ai_answer_scroll(&mut self, value: usize) {
-        let max = self.ai_answer_max_scroll();
-        if let Some(answer) = &mut self.ask {
-            answer.scroll = value.min(max);
-        }
+            .saturating_sub(self.ai_answer_height().max(1))
     }
 
     fn drain_ai(&mut self) -> bool {
@@ -4324,26 +4752,50 @@ impl App {
                         continue;
                     }
                     self.ask_job = None;
-                    let Some(answer) = &mut self.ask else {
-                        continue;
-                    };
-                    match result {
-                        Ok(text) => {
-                            answer.status = AskStatus::Ready;
-                            answer.answer = text;
-                            answer.message.clear();
-                            answer.scroll = 0;
-                            if self.ask_view {
-                                self.toast("AI answer ready.");
-                            } else {
-                                self.toast("AI answer ready. Press F6 to view.");
+                    let (ok, was_followup) = {
+                        let Some(answer) = &mut self.ask else {
+                            continue;
+                        };
+                        if answer.turns.is_empty() {
+                            continue;
+                        }
+                        let was_followup = answer.turns.len() > 1;
+                        answer.clear_selection();
+                        let Some(turn) = answer.last_turn_mut() else {
+                            continue;
+                        };
+                        match result {
+                            Ok(text) => {
+                                turn.status = AskStatus::Ready;
+                                turn.answer = text;
+                                turn.message.clear();
+                                (true, was_followup)
+                            }
+                            Err(error) => {
+                                turn.status = AskStatus::Error;
+                                turn.answer.clear();
+                                turn.message = error;
+                                (false, was_followup)
                             }
                         }
-                        Err(error) => {
-                            answer.status = AskStatus::Error;
-                            answer.message = error;
-                            self.toast("AI request failed.");
+                    };
+                    if ok {
+                        if was_followup {
+                            self.scroll_ask_to_bottom();
+                            self.ask_cursor_to_end();
+                        } else if let Some(answer) = &mut self.ask {
+                            answer.scroll = 0;
+                            answer.cursor = AskPos::default();
                         }
+                        if self.ask_view {
+                            self.toast("AI answer ready.");
+                        } else {
+                            self.toast("AI answer ready. Press F6 to view.");
+                        }
+                    } else {
+                        self.clamp_ask_cursor();
+                        self.ensure_ask_cursor_visible();
+                        self.toast("AI request failed.");
                     }
                 }
                 AiEvent::SpellDone {
@@ -4849,7 +5301,9 @@ impl App {
             KeyCode::Enter => {
                 let kind = input.kind.clone();
                 let value = input.value.trim().to_string();
-                if value.is_empty() && matches!(kind, InputKind::AiQuestion(_)) {
+                if value.is_empty()
+                    && matches!(kind, InputKind::AiQuestion(_) | InputKind::AiFollowUp)
+                {
                     self.toast("Type a question first.");
                     return;
                 }
@@ -4891,6 +5345,7 @@ impl App {
                     }
                     InputKind::ConfigField => {}
                     InputKind::AiQuestion(scope) => self.start_ai_ask(value, scope),
+                    InputKind::AiFollowUp => self.start_ai_followup(value),
                 }
             }
             KeyCode::Tab if matches!(input.kind, InputKind::AiQuestion(_)) => {
@@ -6323,33 +6778,60 @@ impl App {
         let view = area.height as usize;
         let max_scroll = lines.len().saturating_sub(view);
         let scroll = answer.scroll.min(max_scroll);
-        let buf = frame.buffer_mut();
-        for (row, line) in lines.iter().skip(scroll).take(view).enumerate() {
-            let style = match line.kind {
-                AskLineKind::Header => Style::default()
-                    .bg(p.page_bg)
-                    .fg(p.heading)
-                    .add_modifier(Modifier::BOLD),
-                AskLineKind::Question => Style::default().bg(p.page_bg).fg(p.dim),
-                AskLineKind::Body => Style::default().bg(p.page_bg).fg(p.plain),
-                AskLineKind::Status => Style::default().bg(p.page_bg).fg(p.accent),
-                AskLineKind::Error => Style::default().bg(p.page_bg).fg(p.error),
-            };
-            buf.set_stringn(margin as u16, area.y + row as u16, &line.text, tw, style);
-        }
-        if has_left {
-            let x = (margin - 1) as u16;
-            for y in area.y..area.y.saturating_add(area.height) {
-                buf[(x, y)].set_char('│');
-                buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
+        {
+            let buf = frame.buffer_mut();
+            for (row, line) in lines.iter().skip(scroll).take(view).enumerate() {
+                let base_style = match line.kind {
+                    AskLineKind::Header => Style::default()
+                        .bg(p.page_bg)
+                        .fg(p.heading)
+                        .add_modifier(Modifier::BOLD),
+                    AskLineKind::Question => Style::default().bg(p.page_bg).fg(p.dim),
+                    AskLineKind::Body => Style::default().bg(p.page_bg).fg(p.plain),
+                    AskLineKind::Status => Style::default().bg(p.page_bg).fg(p.accent),
+                    AskLineKind::Error => Style::default().bg(p.page_bg).fg(p.error),
+                };
+                let y = area.y + row as u16;
+                let mut x = margin as u16;
+                for (index, ch) in line.text.chars().enumerate() {
+                    if x >= area.x + area.width {
+                        break;
+                    }
+                    let mut style = base_style;
+                    if ask_pos_selected(answer, line.logical, line.start + index) {
+                        style = style.bg(p.selection_bg);
+                    }
+                    buf[(x, y)].set_char(ch);
+                    buf[(x, y)].set_style(style);
+                    x += UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+                }
+            }
+            if has_left {
+                let x = (margin - 1) as u16;
+                for y in area.y..area.y.saturating_add(area.height) {
+                    buf[(x, y)].set_char('│');
+                    buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
+                }
+            }
+            if has_right {
+                let x = (margin + tw) as u16;
+                for y in area.y..area.y.saturating_add(area.height) {
+                    buf[(x, y)].set_char('│');
+                    buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
+                }
             }
         }
-        if has_right {
-            let x = (margin + tw) as u16;
-            for y in area.y..area.y.saturating_add(area.height) {
-                buf[(x, y)].set_char('│');
-                buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
-            }
+        if self.overlay != Overlay::None || view == 0 {
+            return;
+        }
+        let (row, col) = ask_cursor_display(&lines, answer.cursor, tw);
+        if row >= scroll && row < scroll + view {
+            let display_row = row - scroll;
+            let col = col.min(tw.saturating_sub(1));
+            let x = (margin + col).min(width.saturating_sub(1)) as u16;
+            let y = area.y + display_row as u16;
+            let cell = &mut frame.buffer_mut()[(x, y)];
+            cell.set_style(Style::default().bg(p.cursor_bg).fg(p.cursor_fg));
         }
     }
 
@@ -6467,7 +6949,7 @@ impl App {
             spans.push(Span::styled("  │  ", Style::default().fg(p.dim)));
         }
         if let Some(answer) = &self.ask {
-            let (label, color) = match answer.status {
+            let (label, color) = match answer.status() {
                 AskStatus::Pending => ("AI ANSWER…", p.accent),
                 AskStatus::Ready => ("AI ANSWER", p.accent),
                 AskStatus::Error => ("AI ANSWER!", p.error),
@@ -6476,6 +6958,16 @@ impl App {
                 label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
+            if self.ask_view && answer.has_selection() {
+                let text = ask_selection_text(answer).unwrap_or_default();
+                let words = text.split_whitespace().count();
+                let chars = text.chars().filter(|c| *c != '\n').count();
+                spans.push(Span::styled("  │  ", Style::default().fg(p.dim)));
+                spans.push(Span::styled(
+                    format!("SEL {}w · {}c", fmt_num(words), fmt_num(chars)),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ));
+            }
             if !self.ask_view {
                 spans.push(Span::styled(" F6", Style::default().fg(p.dim)));
             }
@@ -6518,7 +7010,7 @@ impl App {
                 self.save_state.text().to_string(),
                 Style::default().fg(self.save_state.color(p)),
             ));
-            if ed.has_selection() {
+            if !self.ask_view && ed.has_selection() {
                 spans.push(Span::styled("  │  ", Style::default().fg(p.dim)));
                 spans.push(Span::styled(
                     format!(
@@ -6729,7 +7221,8 @@ impl App {
             Line::from("Ctrl+O open from Nextcloud   Ctrl+S save now"),
             Line::from("F3 find                      Ctrl+, configuration"),
             Line::from("F5 spelling check            F8 AI writing check"),
-            Line::from("F4 ask AI                    F6 show/hide AI answer"),
+            Line::from("F4 ask AI / follow-up        F6 show/hide AI answer"),
+            Line::from("AI answer: Ctrl+Space mark · Ctrl+C copy · R retry"),
             Line::from("F7 notes sidecar             F9 menu bar · themes"),
             Line::from("Alt+H help / Alt+A about    PgUp/PgDn page"),
             Line::from("Ctrl+Home/End chapter start/end"),
@@ -7432,9 +7925,19 @@ enum AskLineKind {
     Error,
 }
 
+#[derive(Clone, Debug)]
+struct AskLogicalLine {
+    text: String,
+    kind: AskLineKind,
+}
+
+#[derive(Clone, Debug)]
 struct AskLine {
     text: String,
     kind: AskLineKind,
+    logical: usize,
+    start: usize,
+    end: usize,
 }
 
 fn ask_prompt_label(scope: AskScope, can_toggle: bool) -> String {
@@ -7448,8 +7951,20 @@ fn ask_prompt_label(scope: AskScope, can_toggle: bool) -> String {
     }
 }
 
-fn ask_buffer_lines(answer: &AskAnswer, width: usize) -> Vec<AskLine> {
-    let width = width.max(1);
+fn ask_history(answer: &AskAnswer, end: usize) -> Vec<ai::AskExchange> {
+    answer
+        .turns
+        .iter()
+        .take(end)
+        .filter(|turn| turn.status == AskStatus::Ready)
+        .map(|turn| ai::AskExchange {
+            question: turn.question.clone(),
+            answer: turn.answer.clone(),
+        })
+        .collect()
+}
+
+fn ask_logical_lines(answer: &AskAnswer) -> Vec<AskLogicalLine> {
     let mut lines = Vec::new();
     let heading = if answer.chapter_heading.trim().is_empty() {
         format!("Chapter {}", answer.chapter + 1)
@@ -7466,55 +7981,223 @@ fn ask_buffer_lines(answer: &AskAnswer, width: usize) -> Vec<AskLine> {
             answer.model
         )
     };
-    push_ask_lines(&mut lines, &header, width, AskLineKind::Header);
-    push_ask_lines(&mut lines, "", width, AskLineKind::Body);
-    push_ask_lines(
-        &mut lines,
-        &format!("Q: {}", answer.question),
-        width,
-        AskLineKind::Question,
-    );
-    push_ask_lines(&mut lines, "", width, AskLineKind::Body);
-    match answer.status {
-        AskStatus::Pending => {
-            push_ask_lines(&mut lines, &answer.message, width, AskLineKind::Status);
+    push_logical_lines(&mut lines, &header, AskLineKind::Header);
+    push_logical_lines(&mut lines, "", AskLineKind::Body);
+    for (index, turn) in answer.turns.iter().enumerate() {
+        if index > 0 {
+            push_logical_lines(&mut lines, "", AskLineKind::Body);
         }
-        AskStatus::Ready => {
-            let text = if answer.answer.trim().is_empty() {
-                "(The AI returned an empty answer.)"
-            } else {
-                &answer.answer
-            };
-            push_ask_lines(&mut lines, text, width, AskLineKind::Body);
-        }
-        AskStatus::Error => {
-            push_ask_lines(&mut lines, &answer.message, width, AskLineKind::Error);
-            push_ask_lines(&mut lines, "", width, AskLineKind::Body);
-            push_ask_lines(
-                &mut lines,
-                "Press R to retry or F4 to ask another question.",
-                width,
-                AskLineKind::Status,
-            );
+        push_logical_lines(
+            &mut lines,
+            &format!("Q: {}", turn.question),
+            AskLineKind::Question,
+        );
+        push_logical_lines(&mut lines, "", AskLineKind::Body);
+        match turn.status {
+            AskStatus::Pending => {
+                push_logical_lines(&mut lines, &turn.message, AskLineKind::Status);
+            }
+            AskStatus::Ready => {
+                let text = if turn.answer.trim().is_empty() {
+                    "(The AI returned an empty answer.)"
+                } else {
+                    &turn.answer
+                };
+                push_logical_lines(&mut lines, text, AskLineKind::Body);
+            }
+            AskStatus::Error => {
+                push_logical_lines(&mut lines, &turn.message, AskLineKind::Error);
+                push_logical_lines(&mut lines, "", AskLineKind::Body);
+                push_logical_lines(
+                    &mut lines,
+                    "Press R to retry or F4 to ask another question.",
+                    AskLineKind::Status,
+                );
+            }
         }
     }
     lines
 }
 
-fn push_ask_lines(out: &mut Vec<AskLine>, text: &str, width: usize, kind: AskLineKind) {
-    for line in wrap_display(text, width) {
-        out.push(AskLine { text: line, kind });
+fn push_logical_lines(out: &mut Vec<AskLogicalLine>, text: &str, kind: AskLineKind) {
+    for raw in text.split('\n') {
+        out.push(AskLogicalLine {
+            text: raw.to_string(),
+            kind,
+        });
     }
 }
 
-/// Wrap plain text to a display width. Explicit newlines are preserved and
-/// blank lines stay blank. Long words are split rather than overflowing.
-fn wrap_display(text: &str, width: usize) -> Vec<String> {
+fn ask_buffer_lines(answer: &AskAnswer, width: usize) -> Vec<AskLine> {
+    let width = width.max(1);
+    let logical = ask_logical_lines(answer);
+    let mut lines = Vec::new();
+    for (index, source) in logical.iter().enumerate() {
+        for (text, start, end) in wrap_display_spans(&source.text, width) {
+            lines.push(AskLine {
+                text,
+                kind: source.kind,
+                logical: index,
+                start,
+                end,
+            });
+        }
+    }
+    lines
+}
+
+fn ask_selection_text(answer: &AskAnswer) -> Option<String> {
+    let (start, end) = answer.selection_bounds()?;
+    let lines = ask_logical_lines(answer);
+    if lines.is_empty() || start.line >= lines.len() || end.line >= lines.len() {
+        return None;
+    }
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate().take(end.line + 1).skip(start.line) {
+        if index > start.line {
+            out.push('\n');
+        }
+        let chars: Vec<char> = line.text.chars().collect();
+        let from = if index == start.line {
+            start.col.min(chars.len())
+        } else {
+            0
+        };
+        let to = if index == end.line {
+            end.col.min(chars.len())
+        } else {
+            chars.len()
+        };
+        if from < to {
+            out.extend(chars[from..to].iter());
+        }
+    }
+    Some(out)
+}
+
+fn ask_pos_selected(answer: &AskAnswer, line: usize, col: usize) -> bool {
+    let Some((start, end)) = answer.selection_bounds() else {
+        return false;
+    };
+    let pos = AskPos { line, col };
+    start <= pos && pos < end
+}
+
+fn ask_clamp_pos(pos: &mut AskPos, lines: &[AskLogicalLine]) {
+    if lines.is_empty() {
+        *pos = AskPos::default();
+        return;
+    }
+    pos.line = pos.line.min(lines.len() - 1);
+    let len = lines[pos.line].text.chars().count();
+    pos.col = pos.col.min(len);
+}
+
+fn ask_pos_left(lines: &[AskLogicalLine], mut pos: AskPos) -> AskPos {
+    if pos.col > 0 {
+        pos.col -= 1;
+    } else if pos.line > 0 {
+        pos.line -= 1;
+        pos.col = lines
+            .get(pos.line)
+            .map(|line| line.text.chars().count())
+            .unwrap_or(0);
+    }
+    pos
+}
+
+fn ask_pos_right(lines: &[AskLogicalLine], mut pos: AskPos) -> AskPos {
+    let len = lines
+        .get(pos.line)
+        .map(|line| line.text.chars().count())
+        .unwrap_or(0);
+    if pos.col < len {
+        pos.col += 1;
+    } else if pos.line + 1 < lines.len() {
+        pos.line += 1;
+        pos.col = 0;
+    }
+    pos
+}
+
+fn ask_cursor_display(lines: &[AskLine], pos: AskPos, width: usize) -> (usize, usize) {
+    let width = width.max(1);
+    let rows: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.logical == pos.line)
+        .map(|(index, _)| index)
+        .collect();
+    if rows.is_empty() {
+        return (0, 0);
+    }
+    let mut chosen = *rows.last().unwrap();
+    let mut offset = lines[chosen].text.chars().count();
+    for (row_index, &index) in rows.iter().enumerate() {
+        let line = &lines[index];
+        if pos.col >= line.start && pos.col < line.end {
+            chosen = index;
+            offset = pos.col - line.start;
+            break;
+        }
+        if pos.col == line.end {
+            let next_starts_here = rows
+                .get(row_index + 1)
+                .is_some_and(|&next_index| lines[next_index].start == pos.col);
+            if next_starts_here {
+                continue;
+            }
+            chosen = index;
+            offset = line.text.chars().count();
+            break;
+        }
+    }
+    let col: usize = lines[chosen]
+        .text
+        .chars()
+        .take(offset)
+        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum();
+    let mut row = chosen;
+    let mut col = col;
+    if col >= width {
+        if row + 1 < lines.len() {
+            row += 1;
+            col = 0;
+        } else {
+            col = width.saturating_sub(1);
+        }
+    }
+    (row, col)
+}
+
+fn ask_display_to_pos(lines: &[AskLine], row: usize, desired_col: usize) -> AskPos {
+    let Some(line) = lines.get(row) else {
+        return AskPos::default();
+    };
+    let mut col = 0usize;
+    let mut offset = 0usize;
+    for ch in line.text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + w > desired_col {
+            break;
+        }
+        col += w;
+        offset += 1;
+    }
+    let len = line.text.chars().count();
+    AskPos {
+        line: line.logical,
+        col: line.start + offset.min(len),
+    }
+}
+
+fn wrap_display_spans(text: &str, width: usize) -> Vec<(String, usize, usize)> {
     let width = width.max(1);
     let mut out = Vec::new();
     for raw in text.split('\n') {
         if raw.is_empty() {
-            out.push(String::new());
+            out.push((String::new(), 0, 0));
             continue;
         }
         let chars: Vec<char> = raw.chars().collect();
@@ -7535,23 +8218,33 @@ fn wrap_display(text: &str, width: usize) -> Vec<String> {
                 end += 1;
             }
             if end == chars.len() {
-                out.push(chars[start..].iter().collect());
+                out.push((chars[start..].iter().collect(), start, chars.len()));
                 break;
             }
             if chars[end] == ' ' {
-                out.push(chars[start..end].iter().collect());
+                out.push((chars[start..end].iter().collect(), start, end));
                 start = end + 1;
             } else if let Some(space) = last_space.filter(|space| *space > start) {
-                out.push(chars[start..space].iter().collect());
+                out.push((chars[start..space].iter().collect(), start, space));
                 start = space + 1;
             } else {
                 let take = end.max(start + 1);
-                out.push(chars[start..take].iter().collect());
+                out.push((chars[start..take].iter().collect(), start, take));
                 start = take;
             }
         }
     }
     out
+}
+
+/// Wrap plain text to a display width. Explicit newlines are preserved and
+/// blank lines stay blank. Long words are split rather than overflowing.
+#[cfg(test)]
+fn wrap_display(text: &str, width: usize) -> Vec<String> {
+    wrap_display_spans(text, width)
+        .into_iter()
+        .map(|(line, _, _)| line)
+        .collect()
 }
 
 fn ai_issue_line(issue: &ai::Issue, index: usize) -> String {
@@ -7859,17 +8552,22 @@ mod tests {
 
     fn sample_ask_answer(status: AskStatus, answer: &str, message: &str) -> AskAnswer {
         AskAnswer {
-            question: "Can he really drive that car?".to_string(),
             scope: AskScope::Selection,
             chapter: 2,
             book_title: "My Book".to_string(),
             chapter_heading: "3. The Garage".to_string(),
             source: "He shifted into fourth.".to_string(),
-            status,
-            answer: answer.to_string(),
-            message: message.to_string(),
             model: "test-model".to_string(),
             scroll: 0,
+            turns: vec![AskTurn {
+                question: "Can he really drive that car?".to_string(),
+                status,
+                answer: answer.to_string(),
+                message: message.to_string(),
+            }],
+            cursor: AskPos::default(),
+            mark: None,
+            mark_finalized: false,
         }
     }
 
@@ -7910,6 +8608,104 @@ mod tests {
         assert_eq!(wrap_display("a\n\nb", 5), vec!["a", "", "b"]);
         assert_eq!(wrap_display("abcdef", 3), vec!["abc", "def"]);
         assert_eq!(wrap_display("", 5), vec![""]);
+    }
+
+    #[test]
+    fn ask_buffer_shows_follow_up_turns_in_order() {
+        let mut answer = sample_ask_answer(AskStatus::Ready, "First answer.", "");
+        answer.turns.push(AskTurn {
+            question: "And then?".to_string(),
+            status: AskStatus::Ready,
+            answer: "Second answer.".to_string(),
+            message: String::new(),
+        });
+        let lines = ask_buffer_lines(&answer, 60);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        let q1 = text
+            .iter()
+            .position(|line| *line == "Q: Can he really drive that car?")
+            .unwrap();
+        let a1 = text
+            .iter()
+            .position(|line| *line == "First answer.")
+            .unwrap();
+        let q2 = text
+            .iter()
+            .position(|line| *line == "Q: And then?")
+            .unwrap();
+        let a2 = text
+            .iter()
+            .position(|line| *line == "Second answer.")
+            .unwrap();
+        assert!(q1 < a1 && a1 < q2 && q2 < a2);
+    }
+
+    #[test]
+    fn ask_selection_spans_soft_wraps_and_lines() {
+        let mut answer = sample_ask_answer(AskStatus::Ready, "one two three\nfour five", "");
+        let lines = ask_buffer_lines(&answer, 7);
+        assert!(lines.iter().any(|line| line.text == "one two"));
+        let logical = ask_logical_lines(&answer);
+        let answer_line = logical
+            .iter()
+            .position(|line| line.text.starts_with("one two three"))
+            .unwrap();
+        answer.mark = Some(AskPos {
+            line: answer_line,
+            col: 4,
+        });
+        answer.cursor = AskPos {
+            line: answer_line + 1,
+            col: 4,
+        };
+        assert_eq!(
+            ask_selection_text(&answer).as_deref(),
+            Some("two three\nfour")
+        );
+        assert!(ask_pos_selected(&answer, answer_line, 4));
+        assert!(!ask_pos_selected(&answer, answer_line, 3));
+    }
+
+    #[test]
+    fn ask_cursor_maps_between_logical_and_display_positions() {
+        let mut answer = sample_ask_answer(AskStatus::Ready, "one two three", "");
+        let lines = ask_buffer_lines(&answer, 7);
+        let logical = ask_logical_lines(&answer);
+        let answer_line = logical
+            .iter()
+            .position(|line| line.text == "one two three")
+            .unwrap();
+        let pos = AskPos {
+            line: answer_line,
+            col: 8,
+        };
+        let (row, col) = ask_cursor_display(&lines, pos, 7);
+        assert_eq!(lines[row].text, "three");
+        assert_eq!(col, 0);
+        assert_eq!(
+            ask_display_to_pos(&lines, row, 2),
+            AskPos {
+                line: answer_line,
+                col: 10
+            }
+        );
+        answer.cursor = pos;
+        let moved = ask_pos_right(&logical, pos);
+        assert_eq!(
+            moved,
+            AskPos {
+                line: answer_line,
+                col: 9
+            }
+        );
+        let left = ask_pos_left(
+            &logical,
+            AskPos {
+                line: answer_line,
+                col: 0,
+            },
+        );
+        assert_eq!(left.line, answer_line - 1);
     }
 
     #[test]
