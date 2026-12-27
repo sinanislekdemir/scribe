@@ -16,10 +16,11 @@ pub enum ThemeName {
     Catppuccin,
     SolarizedDark,
     SolarizedLight,
+    DuskPaper,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 10] = [
+    pub const ALL: [ThemeName; 11] = [
         ThemeName::Monokai,
         ThemeName::Nord,
         ThemeName::OneDark,
@@ -30,6 +31,7 @@ impl ThemeName {
         ThemeName::Catppuccin,
         ThemeName::SolarizedDark,
         ThemeName::SolarizedLight,
+        ThemeName::DuskPaper,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,6 +46,7 @@ impl ThemeName {
             ThemeName::Catppuccin => "Catppuccin",
             ThemeName::SolarizedDark => "Solarized Dark",
             ThemeName::SolarizedLight => "Solarized Light",
+            ThemeName::DuskPaper => "Dusk Paper (light)",
         }
     }
 
@@ -69,6 +72,7 @@ impl ThemeName {
             ThemeName::Catppuccin => CATPPUCCIN,
             ThemeName::SolarizedDark => SOLARIZED_DARK,
             ThemeName::SolarizedLight => SOLARIZED_LIGHT,
+            ThemeName::DuskPaper => DUSK_PAPER,
         }
     }
 }
@@ -346,6 +350,32 @@ const SOLARIZED_LIGHT: Palette = Palette {
     cursor_bg: Color::Rgb(88, 110, 117),
 };
 
+/// Dim, warm light theme for low-light rooms: a muted paper background
+/// (much darker than Solarized Light) with near-black ink.
+const DUSK_PAPER: Palette = Palette {
+    plain: Color::Rgb(20, 20, 20),
+    bold: Color::Rgb(138, 75, 19),
+    italic: Color::Rgb(75, 63, 114),
+    both: Color::Rgb(145, 55, 90),
+    heading: Color::Rgb(31, 95, 91),
+    accent: Color::Rgb(122, 90, 18),
+    dim: Color::Rgb(110, 104, 94),
+    good: Color::Rgb(47, 107, 58),
+    error: Color::Rgb(163, 47, 47),
+    panel_bg: Color::Rgb(196, 189, 174),
+    bar_bg: Color::Rgb(186, 179, 164),
+    editor_bg: Color::Rgb(207, 200, 184),
+    page_bg: Color::Rgb(214, 208, 193),
+    page_border: Color::Rgb(166, 159, 144),
+    select_bg: Color::Rgb(189, 183, 168),
+    select_fg: Color::Rgb(20, 20, 20),
+    selection_bg: Color::Rgb(194, 180, 154),
+    ai_issue_bg: Color::Rgb(211, 199, 168),
+    ai_focus_bg: Color::Rgb(201, 181, 138),
+    cursor_fg: Color::Rgb(207, 200, 184),
+    cursor_bg: Color::Rgb(20, 20, 20),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,8 +393,10 @@ mod tests {
         assert_eq!(ThemeName::Nord.next(), ThemeName::OneDark);
         assert_eq!(ThemeName::OneDark.next(), ThemeName::Paper);
         assert_eq!(ThemeName::Paper.next(), ThemeName::Gruvbox);
-        assert_eq!(ThemeName::SolarizedLight.next(), ThemeName::Monokai);
-        assert_eq!(ThemeName::Monokai.prev(), ThemeName::SolarizedLight);
+        assert_eq!(ThemeName::SolarizedLight.next(), ThemeName::DuskPaper);
+        assert_eq!(ThemeName::DuskPaper.next(), ThemeName::Monokai);
+        assert_eq!(ThemeName::Monokai.prev(), ThemeName::DuskPaper);
+        assert_eq!(ThemeName::DuskPaper.prev(), ThemeName::SolarizedLight);
         assert_eq!(ThemeName::Paper.prev(), ThemeName::OneDark);
     }
 
