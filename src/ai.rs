@@ -422,6 +422,27 @@ where
     Ok(issues)
 }
 
+/// Send one system+user prompt and return the assistant's text.
+/// Used by the chapter-brief extractor; it does not edit the document.
+pub(crate) fn complete(
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String> {
+    let messages = [
+        Message {
+            role: "system",
+            content: system,
+        },
+        Message {
+            role: "user",
+            content: user,
+        },
+    ];
+    request_chat(cfg, &messages, max_tokens)
+}
+
 /// Send a tiny request to verify the endpoint, model, and key.
 pub fn test_connection(cfg: &AiConfig) -> Result<String> {
     let mut cfg = cfg.clone();

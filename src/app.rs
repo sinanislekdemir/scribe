@@ -1,7 +1,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
@@ -17,6 +19,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::ai;
 use crate::backups;
+use crate::brief;
 use crate::config::{self, Config};
 use crate::editor::{
     ClipText, Cursor, Editor, LineKind, MarkResult, smart_quote_for, smart_single_quote_for,
@@ -319,6 +322,8 @@ enum MenuAction {
     SpellCheck,
     AiAsk,
     AiAnswer,
+    ChapterBrief,
+    ClearBriefCache,
     Config,
     Notes,
     About,
@@ -536,6 +541,17 @@ const MENUS: &[MenuDef] = &[
                 shortcut: "F6",
                 action: MenuAction::AiAnswer,
             },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                label: "Chapter brief (AI)…",
+                shortcut: "F2",
+                action: MenuAction::ChapterBrief,
+            },
+            MenuEntry::Item {
+                label: "Clear brief cache (all chapters)",
+                shortcut: "",
+                action: MenuAction::ClearBriefCache,
+            },
         ],
     },
     MenuDef {
@@ -669,6 +685,19 @@ enum AiEvent {
         chapter: usize,
         text_hash: u64,
         result: std::result::Result<Vec<spell::Finding>, String>,
+    },
+    BriefStarted {
+        job_id: u64,
+        index: usize,
+    },
+    BriefChapter {
+        job_id: u64,
+        index: usize,
+        result: std::result::Result<brief::BriefResult, String>,
+    },
+    BriefDone {
+        job_id: u64,
+        cache_error: Option<String>,
     },
     TestDone {
         result: std::result::Result<String, String>,
@@ -933,6 +962,63 @@ impl AskAnswer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BriefStatus {
+    Running,
+    Ready,
+}
+
+#[derive(Clone, Debug)]
+enum BriefChapterStatus {
+    Pending,
+    Running,
+    Done,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+struct BriefChapterState {
+    heading: String,
+    empty: bool,
+    status: BriefChapterStatus,
+    brief: Option<brief::ChapterBrief>,
+    cached: bool,
+}
+
+impl BriefChapterState {
+    fn finished(&self) -> bool {
+        matches!(
+            self.status,
+            BriefChapterStatus::Done | BriefChapterStatus::Error(_)
+        )
+    }
+}
+
+struct BriefState {
+    book_title: String,
+    model: String,
+    chapters: Vec<BriefChapterState>,
+    status: BriefStatus,
+    scroll: usize,
+    cache_error: Option<String>,
+}
+
+impl BriefState {
+    fn done_count(&self) -> usize {
+        self.chapters
+            .iter()
+            .filter(|chapter| chapter.finished())
+            .count()
+    }
+
+    fn error_count(&self) -> usize {
+        self.chapters
+            .iter()
+            .filter(|chapter| matches!(chapter.status, BriefChapterStatus::Error(_)))
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigField {
     BaseUrl,
     Model,
@@ -1162,6 +1248,11 @@ pub struct App {
     ask: Option<AskAnswer>,
     ask_job: Option<u64>,
     ask_view: bool,
+    brief_job: Option<u64>,
+    brief_cancel: Option<Arc<AtomicBool>>,
+    brief_cache_lock: Arc<Mutex<()>>,
+    brief: Option<BriefState>,
+    brief_view: bool,
     settings: Settings,
     palette: Palette,
     config_panel: Option<ConfigPanel>,
@@ -1239,6 +1330,11 @@ impl App {
             ask: None,
             ask_job: None,
             ask_view: false,
+            brief_job: None,
+            brief_cancel: None,
+            brief_cache_lock: Arc::new(Mutex::new(())),
+            brief: None,
+            brief_view: false,
             settings: ui_settings,
             palette,
             config_panel: None,
@@ -1310,6 +1406,11 @@ impl App {
             ask: None,
             ask_job: None,
             ask_view: false,
+            brief_job: None,
+            brief_cancel: None,
+            brief_cache_lock: Arc::new(Mutex::new(())),
+            brief: None,
+            brief_view: false,
             settings: ui_settings,
             palette,
             config_panel: None,
@@ -1365,7 +1466,7 @@ impl App {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
                     Event::Paste(text) => {
-                        if self.overlay == Overlay::None {
+                        if self.overlay == Overlay::None && !self.ask_view && !self.brief_view {
                             if let Some(ed) = &mut self.editor {
                                 let rev = ed.revision;
                                 ed.insert_text(&text);
@@ -1418,6 +1519,7 @@ impl App {
         self.editor = Some(ed);
         self.search = SearchState::default();
         self.clear_ai_answer();
+        self.clear_brief();
         self.ai_panel = None;
         self.ai_job = None;
         self.spell_job = None;
@@ -2450,7 +2552,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::F(3) {
-            if self.overlay == Overlay::None && !self.ask_view {
+            if self.overlay == Overlay::None && !self.ask_view && !self.brief_view {
                 if self.search.active {
                     self.search_next();
                 } else {
@@ -2463,8 +2565,18 @@ impl App {
             self.handle_search_key(key);
             return;
         }
+        if key.code == KeyCode::F(2) {
+            if self.overlay == Overlay::None && !self.ask_view {
+                if self.brief_view {
+                    self.close_brief();
+                } else {
+                    self.action_chapter_brief();
+                }
+            }
+            return;
+        }
         if key.code == KeyCode::F(9) {
-            if self.ask_view {
+            if self.ask_view || self.brief_view {
                 return;
             }
             match self.overlay {
@@ -2480,14 +2592,14 @@ impl App {
         }
         if key.code == KeyCode::F(8) {
             match self.overlay {
-                Overlay::None if !self.ask_view => self.action_ai_check(),
+                Overlay::None if !self.ask_view && !self.brief_view => self.action_ai_check(),
                 Overlay::AiPanel => self.close_ai_panel(),
                 _ => {}
             }
             return;
         }
         if key.code == KeyCode::F(5) {
-            if !self.ask_view {
+            if !self.ask_view && !self.brief_view {
                 match self.overlay {
                     Overlay::None | Overlay::AiPanel => self.action_spell_check(),
                     _ => {}
@@ -2496,20 +2608,22 @@ impl App {
             return;
         }
         if key.code == KeyCode::F(4) {
-            match self.overlay {
-                Overlay::None | Overlay::Selection => self.action_ai_ask(),
-                _ => {}
+            if !self.brief_view {
+                match self.overlay {
+                    Overlay::None | Overlay::Selection => self.action_ai_ask(),
+                    _ => {}
+                }
             }
             return;
         }
         if key.code == KeyCode::F(6) {
-            if self.overlay == Overlay::None {
+            if self.overlay == Overlay::None && !self.brief_view {
                 self.toggle_ai_answer();
             }
             return;
         }
         if key.code == KeyCode::F(7) {
-            if self.overlay == Overlay::None {
+            if self.overlay == Overlay::None && !self.brief_view {
                 self.action_notes();
             }
             return;
@@ -2551,6 +2665,10 @@ impl App {
         }
         if self.ask_view && self.overlay == Overlay::None {
             self.handle_ai_answer_key(key);
+            return;
+        }
+        if self.brief_view && self.overlay == Overlay::None {
+            self.handle_brief_key(key);
             return;
         }
         match self.overlay {
@@ -2748,6 +2866,7 @@ impl App {
             MenuAction::SpellCheck => self.editor.is_some(),
             MenuAction::AiAsk => self.editor.is_some(),
             MenuAction::AiAnswer => self.editor.is_some() && self.ask.is_some(),
+            MenuAction::ChapterBrief | MenuAction::ClearBriefCache => self.editor.is_some(),
             MenuAction::Notes => self.editor.is_some() && !self.notes_loading,
             MenuAction::DownloadCopy => self.remote_path.is_some() && self.editor.is_some(),
             MenuAction::Cut
@@ -2872,6 +2991,8 @@ impl App {
             MenuAction::SpellCheck => self.action_spell_check(),
             MenuAction::AiAsk => self.action_ai_ask(),
             MenuAction::AiAnswer => self.toggle_ai_answer(),
+            MenuAction::ChapterBrief => self.action_chapter_brief(),
+            MenuAction::ClearBriefCache => self.action_clear_brief_cache(),
             MenuAction::Config => self.action_config(),
             MenuAction::Notes => self.action_notes(),
             MenuAction::About => self.action_about(),
@@ -3385,6 +3506,7 @@ impl App {
         }
         self.search = SearchState::default();
         self.clear_ai_answer();
+        self.clear_brief();
         self.close_ai_panel();
         if self.notes_active {
             self.leave_notes();
@@ -3578,6 +3700,7 @@ impl App {
         self.save_state = doc.save_state;
         self.conflict = doc.conflict;
         self.search = SearchState::default();
+        self.clear_brief();
         self.overlay = if self.conflict {
             Overlay::Conflict
         } else {
@@ -3648,6 +3771,7 @@ impl App {
         self.notes_doc = None;
         self.pending_notes = None;
         self.clear_ai_answer();
+        self.clear_brief();
     }
 
     fn action_config(&mut self) {
@@ -4033,6 +4157,379 @@ impl App {
                 result,
             });
         });
+    }
+
+    fn action_chapter_brief(&mut self) {
+        if self.brief_view {
+            self.close_brief();
+        } else {
+            self.start_brief();
+        }
+    }
+
+    fn brief_target(&self) -> Option<(String, String)> {
+        if let Some(path) = &self.local_path {
+            return Some((local_identity(path), local_display(path)));
+        }
+        if let Some(path) = &self.remote_path {
+            return Some((
+                remote_identity(self.cfg.as_ref(), path),
+                backup_display(path),
+            ));
+        }
+        None
+    }
+
+    fn brief_cache_path(&self) -> Option<PathBuf> {
+        let (identity, display) = self.brief_target()?;
+        brief::cache_path(&identity, &display).ok()
+    }
+
+    fn start_brief(&mut self) {
+        let Some(ed) = &self.editor else {
+            return;
+        };
+        if ed.doc.book.chapters.is_empty() {
+            self.toast("This book has no chapters.");
+            return;
+        }
+        let book_title = ed.doc.book.title.clone();
+        let mut job_chapters = Vec::with_capacity(ed.doc.book.chapters.len());
+        let mut chapters = Vec::with_capacity(ed.doc.book.chapters.len());
+        for index in 0..ed.doc.book.chapters.len() {
+            let heading = ed.doc.book.heading_text(index);
+            let text = ed.chapter_texts(index).join("\n\n");
+            let empty = text.trim().is_empty();
+            let mut hashed = String::new();
+            hashed.push_str(&heading);
+            hashed.push('\u{1f}');
+            hashed.push_str(&text);
+            let hash = stable_hash(&hashed);
+            job_chapters.push(brief::JobChapter {
+                index,
+                heading: heading.clone(),
+                text,
+                hash,
+            });
+            chapters.push(BriefChapterState {
+                heading,
+                empty,
+                status: BriefChapterStatus::Pending,
+                brief: None,
+                cached: false,
+            });
+        }
+        if job_chapters
+            .iter()
+            .all(|chapter| chapter.text.trim().is_empty())
+        {
+            self.toast("This book has no text.");
+            return;
+        }
+
+        if let Some(token) = self.brief_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.brief_job = None;
+
+        let cfg_result = match ai::load() {
+            Ok(Some(cfg)) => {
+                let cfg = cfg.effective();
+                match cfg.validate() {
+                    Ok(()) => Ok(cfg),
+                    Err(error) => Err(format!("AI config error: {error}")),
+                }
+            }
+            Ok(None) => Err("AI is not configured. Run `scribe ai-config`.".to_string()),
+            Err(error) => Err(format!("AI config error: {error}")),
+        };
+        let cfg_ready = cfg_result.is_ok();
+        let model = cfg_result
+            .as_ref()
+            .map(|cfg| cfg.model.clone())
+            .unwrap_or_default();
+
+        self.brief = Some(BriefState {
+            book_title: book_title.clone(),
+            model,
+            chapters,
+            status: BriefStatus::Running,
+            scroll: 0,
+            cache_error: None,
+        });
+        self.brief_view = true;
+        self.ask_view = false;
+        self.overlay = Overlay::None;
+        self.selection_menu = None;
+        self.input = None;
+        self.search = SearchState::default();
+
+        self.ai_seq = self.ai_seq.wrapping_add(1);
+        let job_id = self.ai_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.brief_cancel = Some(cancel.clone());
+        self.brief_job = Some(job_id);
+        self.toast(if cfg_ready {
+            "Preparing chapter brief…"
+        } else {
+            "AI unavailable; checking brief cache…"
+        });
+
+        let cache_path = self.brief_cache_path();
+        let cache_lock = self.brief_cache_lock.clone();
+        let tx = self.ai_tx.clone();
+        let tx_started = tx.clone();
+        let tx_chapter = tx.clone();
+        std::thread::spawn(move || {
+            let cache_error = brief::run_analysis(
+                cfg_result,
+                cache_path.as_deref(),
+                &cache_lock,
+                &book_title,
+                &job_chapters,
+                &cancel,
+                |index| {
+                    let _ = tx_started.send(AiEvent::BriefStarted { job_id, index });
+                },
+                |index, result| {
+                    let _ = tx_chapter.send(AiEvent::BriefChapter {
+                        job_id,
+                        index,
+                        result,
+                    });
+                },
+            );
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(AiEvent::BriefDone {
+                    job_id,
+                    cache_error,
+                });
+            }
+        });
+    }
+
+    fn clear_brief(&mut self) {
+        if let Some(token) = self.brief_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.brief_job = None;
+        self.brief = None;
+        self.brief_view = false;
+    }
+
+    fn close_brief(&mut self) {
+        let was_view = self.brief_view;
+        self.clear_brief();
+        if was_view {
+            self.toast("Back to the document.");
+        }
+    }
+
+    fn action_clear_brief_cache(&mut self) {
+        if let Some(token) = self.brief_cancel.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.brief_job = None;
+        let path = self.brief_cache_path();
+        let had_path = path.is_some();
+        let result = {
+            let _guard = self
+                .brief_cache_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &path {
+                Some(path) => brief::clear_cache(path),
+                None => Ok(false),
+            }
+        };
+        self.brief = None;
+        self.brief_view = false;
+        match result {
+            Ok(true) => self.toast("Chapter brief cache cleared (all chapters)."),
+            Ok(false) if had_path => self.toast("Chapter brief cache is already empty."),
+            Ok(false) => self.toast("No brief cache for this document."),
+            Err(error) => self.toast(format!("Could not clear brief cache: {error}")),
+        }
+    }
+
+    fn handle_brief_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.close_brief(),
+            KeyCode::Up => self.brief_scroll(-1),
+            KeyCode::Down => self.brief_scroll(1),
+            KeyCode::PageUp => {
+                let height = self.brief_content_height() as isize;
+                self.brief_scroll(-height);
+            }
+            KeyCode::PageDown => {
+                let height = self.brief_content_height() as isize;
+                self.brief_scroll(height);
+            }
+            KeyCode::Home => {
+                if let Some(state) = &mut self.brief {
+                    state.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                let max = self.brief_max_scroll();
+                if let Some(state) = &mut self.brief {
+                    state.scroll = max;
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                let running = self
+                    .brief
+                    .as_ref()
+                    .is_some_and(|state| state.status == BriefStatus::Running);
+                if running {
+                    self.toast("Still analyzing chapters…");
+                } else {
+                    self.start_brief();
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => self.action_clear_brief_cache(),
+            _ => {}
+        }
+    }
+
+    fn brief_scroll(&mut self, delta: isize) {
+        let max = self.brief_max_scroll() as isize;
+        if let Some(state) = &mut self.brief {
+            state.scroll = (state.scroll as isize + delta).clamp(0, max) as usize;
+        }
+    }
+
+    fn brief_text_width(&self) -> usize {
+        let (width, _) = crossterm::terminal::size().unwrap_or((100, 40));
+        (width as usize)
+            .saturating_sub(4)
+            .clamp(1, self.settings.max_width)
+    }
+
+    fn brief_content_height(&self) -> usize {
+        let (_, height) = crossterm::terminal::size().unwrap_or((100, 40));
+        (height as usize).saturating_sub(3).max(1)
+    }
+
+    fn brief_display_lines(&self, width: usize) -> Vec<(String, brief::BriefLineKind)> {
+        let mut out = Vec::new();
+        for line in self.brief_logical_lines() {
+            for (wrapped, _, _) in wrap_display_spans(&line.text, width) {
+                out.push((wrapped, line.kind));
+            }
+        }
+        out
+    }
+
+    fn brief_max_scroll(&self) -> usize {
+        let lines = self.brief_display_lines(self.brief_text_width()).len();
+        lines.saturating_sub(self.brief_content_height())
+    }
+
+    fn brief_logical_lines(&self) -> Vec<brief::BriefLine> {
+        use brief::{BriefLine, BriefLineKind as Kind};
+        let Some(state) = &self.brief else {
+            return Vec::new();
+        };
+        if state.status == BriefStatus::Running {
+            let title = state.book_title.trim();
+            let total = state.chapters.len();
+            let done = state.done_count();
+            let mut lines = vec![
+                BriefLine {
+                    kind: Kind::Title,
+                    text: if title.is_empty() {
+                        "(Untitled)".to_string()
+                    } else {
+                        title.to_string()
+                    },
+                },
+                BriefLine {
+                    kind: Kind::Muted,
+                    text: "Chapter brief".to_string(),
+                },
+            ];
+            let progress = if state.model.trim().is_empty() {
+                format!("Progress: {done}/{total} chapters")
+            } else {
+                format!("Progress: {done}/{total} chapters · {}", state.model)
+            };
+            lines.push(BriefLine {
+                kind: Kind::Muted,
+                text: progress,
+            });
+            lines.push(BriefLine {
+                kind: Kind::Body,
+                text: String::new(),
+            });
+            for chapter in &state.chapters {
+                let (kind, text) = match &chapter.status {
+                    BriefChapterStatus::Pending => (Kind::Muted, format!("· {}", chapter.heading)),
+                    BriefChapterStatus::Running => {
+                        (Kind::Body, format!("→ {} — analyzing…", chapter.heading))
+                    }
+                    BriefChapterStatus::Done if chapter.empty => {
+                        (Kind::Muted, format!("✓ {} (empty)", chapter.heading))
+                    }
+                    BriefChapterStatus::Done if chapter.cached => {
+                        (Kind::Good, format!("✓ {} (cached)", chapter.heading))
+                    }
+                    BriefChapterStatus::Done => (Kind::Good, format!("✓ {}", chapter.heading)),
+                    BriefChapterStatus::Error(error) => {
+                        (Kind::Error, format!("! {} — {error}", chapter.heading))
+                    }
+                };
+                lines.push(BriefLine { kind, text });
+            }
+            if let Some(error) = &state.cache_error {
+                lines.push(BriefLine {
+                    kind: Kind::Body,
+                    text: String::new(),
+                });
+                lines.push(BriefLine {
+                    kind: Kind::Error,
+                    text: format!("Cache warning: {error}"),
+                });
+            }
+            return lines;
+        }
+
+        let chapters: Vec<brief::RenderChapter> = state
+            .chapters
+            .iter()
+            .map(|chapter| match &chapter.status {
+                BriefChapterStatus::Done => brief::RenderChapter {
+                    heading: chapter.heading.clone(),
+                    brief: chapter.brief.clone(),
+                    error: None,
+                    empty: chapter.empty,
+                },
+                BriefChapterStatus::Error(error) => brief::RenderChapter {
+                    heading: chapter.heading.clone(),
+                    brief: None,
+                    error: Some(error.clone()),
+                    empty: chapter.empty,
+                },
+                BriefChapterStatus::Pending | BriefChapterStatus::Running => brief::RenderChapter {
+                    heading: chapter.heading.clone(),
+                    brief: None,
+                    error: Some("not analyzed".to_string()),
+                    empty: chapter.empty,
+                },
+            })
+            .collect();
+        let mut lines = brief::render_brief(&state.book_title, &chapters);
+        if let Some(error) = &state.cache_error {
+            lines.push(BriefLine {
+                kind: Kind::Body,
+                text: String::new(),
+            });
+            lines.push(BriefLine {
+                kind: Kind::Error,
+                text: format!("Cache warning: {error}"),
+            });
+        }
+        lines
     }
 
     fn ai_ready(&mut self) -> bool {
@@ -4888,6 +5385,70 @@ impl App {
                             self.toast("Spelling check failed.");
                         }
                     }
+                }
+                AiEvent::BriefStarted { job_id, index } => {
+                    if self.brief_job != Some(job_id) {
+                        continue;
+                    }
+                    if let Some(state) = &mut self.brief
+                        && let Some(chapter) = state.chapters.get_mut(index)
+                    {
+                        chapter.status = BriefChapterStatus::Running;
+                    }
+                }
+                AiEvent::BriefChapter {
+                    job_id,
+                    index,
+                    result,
+                } => {
+                    if self.brief_job != Some(job_id) {
+                        continue;
+                    }
+                    if let Some(state) = &mut self.brief
+                        && let Some(chapter) = state.chapters.get_mut(index)
+                    {
+                        match result {
+                            Ok(outcome) => {
+                                chapter.status = BriefChapterStatus::Done;
+                                chapter.cached = outcome.cached;
+                                chapter.brief = Some(outcome.brief);
+                            }
+                            Err(error) => {
+                                chapter.status = BriefChapterStatus::Error(error);
+                                chapter.brief = None;
+                                chapter.cached = false;
+                            }
+                        }
+                    }
+                }
+                AiEvent::BriefDone {
+                    job_id,
+                    cache_error,
+                } => {
+                    if self.brief_job != Some(job_id) {
+                        continue;
+                    }
+                    self.brief_job = None;
+                    self.brief_cancel = None;
+                    let mut errors = 0usize;
+                    let mut had_cache_error = false;
+                    if let Some(state) = &mut self.brief {
+                        state.status = BriefStatus::Ready;
+                        state.scroll = 0;
+                        if let Some(error) = cache_error {
+                            state.cache_error = Some(error);
+                            had_cache_error = true;
+                        }
+                        errors = state.error_count();
+                    }
+                    let message = if errors > 0 {
+                        format!("Chapter brief ready with {errors} error(s). Press R to retry.")
+                    } else if had_cache_error {
+                        "Chapter brief ready (cache not saved).".to_string()
+                    } else {
+                        "Chapter brief ready.".to_string()
+                    };
+                    self.toast(message);
                 }
                 AiEvent::TestDone { result } => {
                     if let Some(panel) = &mut self.config_panel {
@@ -5872,7 +6433,9 @@ impl App {
         };
         frame.render_widget(Clear, editor_area);
         fill_default_bg(frame.buffer_mut(), editor_area, p.editor_bg);
-        if self.ask_view && self.ask.is_some() {
+        if self.brief_view && self.brief.is_some() {
+            self.draw_brief(frame, editor_area);
+        } else if self.ask_view && self.ask.is_some() {
             self.draw_ask_answer(frame, editor_area);
         } else if let Some(ed) = &self.editor {
             self.draw_editor(frame, ed, editor_area);
@@ -6747,6 +7310,104 @@ impl App {
         }
     }
 
+    fn draw_brief(&self, frame: &mut Frame, area: Rect) {
+        let p = self.palette;
+        let Some(state) = &self.brief else {
+            return;
+        };
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        let tw = (width.saturating_sub(4)).clamp(1, self.settings.max_width);
+        let margin = width.saturating_sub(tw) / 2;
+        let has_left = margin >= 1;
+        let has_right = margin + tw < width;
+        let page_x = if has_left { margin - 1 } else { margin };
+        let page_end = if has_right {
+            margin + tw + 1
+        } else {
+            margin + tw
+        };
+        let page_w = page_end
+            .saturating_sub(page_x)
+            .min(width.saturating_sub(page_x));
+        let page_rect = Rect {
+            x: page_x as u16,
+            y: area.y,
+            width: page_w as u16,
+            height: area.height,
+        };
+        fill_bg(frame.buffer_mut(), page_rect, p.page_bg);
+
+        let lines = self.brief_display_lines(tw);
+        let view = area.height.saturating_sub(1) as usize;
+        let max_scroll = lines.len().saturating_sub(view);
+        let scroll = state.scroll.min(max_scroll);
+        {
+            let buf = frame.buffer_mut();
+            for (row, (text, kind)) in lines.iter().skip(scroll).take(view).enumerate() {
+                let style = match kind {
+                    brief::BriefLineKind::Title => Style::default()
+                        .bg(p.page_bg)
+                        .fg(p.heading)
+                        .add_modifier(Modifier::BOLD),
+                    brief::BriefLineKind::Heading => Style::default()
+                        .bg(p.page_bg)
+                        .fg(p.accent)
+                        .add_modifier(Modifier::BOLD),
+                    brief::BriefLineKind::Body => Style::default().bg(p.page_bg).fg(p.plain),
+                    brief::BriefLineKind::Muted => Style::default().bg(p.page_bg).fg(p.dim),
+                    brief::BriefLineKind::Good => Style::default().bg(p.page_bg).fg(p.good),
+                    brief::BriefLineKind::Error => Style::default().bg(p.page_bg).fg(p.error),
+                };
+                let y = area.y + row as u16;
+                let mut x = margin as u16;
+                for ch in text.chars() {
+                    let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if ch_width == 0 {
+                        continue;
+                    }
+                    if x >= area.x + area.width {
+                        break;
+                    }
+                    buf[(x, y)].set_char(ch);
+                    buf[(x, y)].set_style(style);
+                    x += ch_width as u16;
+                }
+            }
+            if has_left {
+                let x = (margin - 1) as u16;
+                for y in area.y..area.y.saturating_add(area.height) {
+                    buf[(x, y)].set_char('│');
+                    buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
+                }
+            }
+            if has_right {
+                let x = (margin + tw) as u16;
+                for y in area.y..area.y.saturating_add(area.height) {
+                    buf[(x, y)].set_char('│');
+                    buf[(x, y)].set_style(Style::default().fg(p.page_border).bg(p.page_bg));
+                }
+            }
+        }
+        let footer = match state.status {
+            BriefStatus::Running => "Esc cancel · C clear cache",
+            BriefStatus::Ready if width >= 76 => {
+                "R retry (uses cache) · C clear cache (all chapters) · Esc close"
+            }
+            BriefStatus::Ready => "R retry · C clear cache · Esc close",
+        };
+        let footer_y = area.y + area.height - 1;
+        frame.buffer_mut().set_stringn(
+            margin as u16,
+            footer_y,
+            footer,
+            tw,
+            Style::default().bg(p.page_bg).fg(p.dim),
+        );
+    }
+
     fn draw_ask_answer(&self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
         let Some(answer) = &self.ask else {
@@ -6973,6 +7634,20 @@ impl App {
             }
             spans.push(Span::styled("  │  ", Style::default().fg(p.dim)));
         }
+        if self.brief_view
+            && let Some(state) = &self.brief
+        {
+            let (label, color) = match state.status {
+                BriefStatus::Running => ("BRIEF…", p.accent),
+                BriefStatus::Ready if state.error_count() > 0 => ("BRIEF!", p.error),
+                BriefStatus::Ready => ("BRIEF", p.good),
+            };
+            spans.push(Span::styled(
+                label,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("  │  ", Style::default().fg(p.dim)));
+        }
         if let Some(ed) = &self.editor {
             spans.push(Span::styled(
                 format!("{} words", fmt_num(ed.total_words)),
@@ -7173,7 +7848,7 @@ impl App {
     fn draw_help(&self, frame: &mut Frame) {
         let p = self.palette;
         let area = frame.area();
-        let rect = centered(area, 76.min(area.width), 35.min(area.height));
+        let rect = centered(area, 76.min(area.width), 36.min(area.height));
         frame.render_widget(Clear, rect);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -7222,6 +7897,7 @@ impl App {
             Line::from("F3 find                      Ctrl+, configuration"),
             Line::from("F5 spelling check            F8 AI writing check"),
             Line::from("F4 ask AI / follow-up        F6 show/hide AI answer"),
+            Line::from("F2 chapter brief (AI) · R retry · C clear cache"),
             Line::from("AI answer: Ctrl+Space mark · Ctrl+C copy · R retry"),
             Line::from("F7 notes sidecar             F9 menu bar · themes"),
             Line::from("Alt+H help / Alt+A about    PgUp/PgDn page"),

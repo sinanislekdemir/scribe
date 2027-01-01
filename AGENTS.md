@@ -27,6 +27,7 @@ src/main.rs       CLI, login wizard, terminal setup
 src/app.rs        TUI state, event loop, rendering, autosave, conflict handling
 src/editor.rs     document cursor, editing, wrapping, pagination, undo, smart quotes
 src/ai.rs         AI writing check: config, OpenAI-compatible client, prompt
+src/brief.rs      whole-book chapter brief prompts, parsing, local cache, rendering
 build.rs          embeds the git tag / version into the binary
 src/model.rs      Book / Chapter / Para / styled characters, counts
 src/odt/mod.rs    ODT read/write, style resolution, unsupported-content refusal
@@ -80,7 +81,7 @@ scribe roundtrip in.odt out.odt
 - `Ctrl+L` requests a full terminal clear + redraw. External processes writing to the TTY can corrupt ratatui’s diff and persist garbage; `Ctrl+L` is the recovery path.
 - The main loop polls every 250 ms but **only draws when something changed**. Input events, `drain_net`/`drain_lock`/`drain_ai`, and `tick` return whether they changed UI state. Do not reintroduce an unconditional `terminal.draw` in the idle loop; it wakes the CPU continuously and drains laptop batteries.
 - Browser launches during login must detach stdio to `/dev/null` and not wait. Firefox/Glean logs inheriting the TTY will corrupt the TUI.
-- Help is `Alt+H`; `F1` is kept only as a fallback. Do **not** bind `Ctrl+H` — terminals send it as Backspace. Word deletion is `Ctrl+W`, not `Ctrl+Backspace`. `F9` is reserved for the menu bar. `F8` is reserved for the AI writing check. `Alt+A` opens About (also `Help → About scribe`).
+- Help is `Alt+H`; `F1` is kept only as a fallback. Do **not** bind `Ctrl+H` — terminals send it as Backspace. Word deletion is `Ctrl+W`, not `Ctrl+Backspace`. `F9` is reserved for the menu bar. `F8` is reserved for the AI writing check. `F2` is reserved for the whole-book chapter brief. `Alt+A` opens About (also `Help → About scribe`).
 - The About overlay shows the version, `CARGO_PKG_AUTHORS` (name + email), `CARGO_PKG_REPOSITORY`, and `CARGO_PKG_LICENSE`. The version comes from `SCRIBE_VERSION`, set by `build.rs` from `git describe --tags --always --dirty` (or the `SCRIBE_VERSION` env var), with `CARGO_PKG_VERSION` as the fallback when git metadata is unavailable. Do not hardcode it. Keep personal infrastructure details (Nextcloud domain, SSH hosts, IPs) out of it.
 - Nextcloud is optional. `scribe open FILE.odt` and `scribe FILE.odt` must never require credentials. With no saved credentials, the no-argument first-run menu offers Nextcloud login, a local `.odt`, and quit; do not force Nextcloud login.
 - Italic is `Alt+I`; most terminals send `Ctrl+I` as Tab. Bold is `Ctrl+B` or `Alt+B`.
@@ -123,6 +124,18 @@ scribe roundtrip in.odt out.odt
 - The ask prompt in `src/ai.rs` is plain text and must not be turned into the JSON copy-editor prompt. It answers questions and must not rewrite prose unless explicitly asked. Follow-up chat messages must keep the original source prompt as the first user message, then prior assistant/user turns, then the follow-up question.
 - Answer selection: the answer view has its own cursor (drawn block, themed `cursor_bg`/`cursor_fg`) and logical-line selection, not an `Editor`. `Ctrl+Space` starts/finalizes a mark, cursor movement extends it, `Ctrl+C` copies the selected text into the app-internal `ClipText` (never the system clipboard), and `Esc` clears the selection before a second `Esc`/`F6` closes the view. Wrapped display rows must map back to logical lines so soft wraps do not become paragraph breaks or lose spaces on copy. Like the editor, moving after a finalized mark clears the selection.
 - While `ask_view` is active, editing keys, search, and the menu are disabled; cursor movement/selection, copy, scrolling, `R`, `Esc`/`F6`, and the global redraw/help/config keys run. `F6` and `F4` are handled before the answer-view handler.
+
+### Chapter brief (AI)
+
+- `F2` (and `Tools → Chapter brief (AI)…`) sends **each chapter separately** to the configured AI endpoint. Do not send the whole book in one request or check only the current chapter.
+- Each chapter analysis returns only character names, probable time period/setting, and places. The final brief must include every chapter, including empty chapters and per-chapter failures; AI errors are non-fatal and never affect saving, locking, or the book model.
+- Long chapters are truncated (not split) so one chapter produces one request. Empty chapters skip the request.
+- Local-only cache under `~/.cache/scribe/briefs/<book-name>-<hash>/brief.json` (mode `0600`, directory `0700`), keyed by the document's local/remote (or notes) identity and a hash of the chapter heading+body. Never cache remotely.
+- Reusing the cache must skip the AI request for unchanged chapters. Cache writes are atomic and may prune stale chapter hashes; corrupt or older-version cache files are treated as empty.
+- Clearing the cache is all-or-nothing for the active book: `C` in the brief view or `Tools → Clear brief cache (all chapters)` removes every chapter's cached data at once, never a single chapter. Cancelled/closed brief jobs must not overwrite a cleared cache.
+- The brief view is a temporary read-only buffer in the editor area, not an `Editor` and not part of the document. It is never saved or inserted. While `brief_view` is active, editing keys, search, and the menu are disabled; scroll keys, `R` (retry, reusing cache), `C` (clear cache), `Esc`/`F2`, and global redraw/help/config/quit keys work.
+- Progress shows per-chapter pending/running/cached/done/error state before the final brief replaces it. `F2` cancels/closes an active brief job; switching files or notes clears the temporary view and cancels the worker. Late `AiEvent` results are ignored unless `job_id` matches.
+- The worker uses the existing `AiEvent` mpsc channel/thread pattern, never blocks the event loop, and stores `brief_job`/`brief_cancel` separately from `ai_job`, `spell_job`, and `ask_job`.
 
 ### Spelling check (Hunspell)
 

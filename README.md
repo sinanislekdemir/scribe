@@ -36,6 +36,8 @@ Built for a narrow document shape:
 - ask AI about a selection or chapter (`F4`), ask follow-up questions in the
   same conversation, and read or copy from the answer in a temporary buffer
   toggled with `F6`
+- whole-book chapter brief (`F2`): every chapter is analyzed separately for
+  characters, time, and places, with progress and a local per-book cache
 
 The TUI is intentionally small: one chapter at a time, a centered 120-column text area, terminal-sized pages, total word/char/page counts, and autosave. When the cursor crosses the bottom of the page, the view scrolls forward by 75%, keeping the last 25% of the previous page visible for context.
 
@@ -155,6 +157,7 @@ scribe --version
 |---|---|
 | `F9` | Open/close the top menu (arrows navigate, Enter runs) |
 | `F7` | Switch to/from the notes sidecar (creates it on first use) |
+| `F2` | Chapter brief for the whole book (per-chapter AI analysis + local cache) |
 | `F5` | Spelling check for the current chapter (opens the suggestions panel) |
 | `F8` | AI writing check for the current chapter (opens the suggestions panel) |
 | `F4` | Ask AI about the selection or current chapter (follow-up in the answer view) |
@@ -482,6 +485,44 @@ Privacy: the current chapter or selected passage, plus your questions and the
 conversation history, is sent to the configured endpoint. Local Ollama keeps it
 on the machine; DeepSeek/OpenAI receive it over HTTPS.
 
+## Chapter brief (AI)
+
+`F2` (or `Tools → Chapter brief (AI)…`) analyzes the **whole book one chapter
+at a time**. Each chapter is sent separately to the configured AI endpoint; the
+model returns a small JSON brief with:
+
+- `characters` — character names appearing in that chapter
+- `time` — the probable time period or temporal setting
+- `places` — places/locations in that chapter
+
+A progress view shows each chapter as pending, analyzing, cached, done, or
+failed. When all chapters finish, the same temporary read-only view is replaced
+by the full brief containing every chapter. Errors stay per chapter and do not
+block the others; an empty chapter is marked without sending it to the AI.
+
+The brief is cached **locally only** in
+`~/.cache/scribe/briefs/<book-name>-<hash>/brief.json` (mode `0600`), keyed by
+the document identity and each chapter's title+text hash. Re-running `F2`
+reuses cached chapters, so only new or edited chapters are sent to the AI.
+Cache clearing is all-or-nothing per book: it removes every chapter's cached
+data at once, not one chapter at a time. Press `C` in the brief view, or use
+`Tools → Clear brief cache (all chapters)`.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓`, `PgUp` / `PgDn` | Scroll the progress list or brief |
+| `Home` / `End` | Jump to the top/end of the brief |
+| `R` | Retry missing/failed chapters (successful cached chapters are reused) |
+| `C` | Clear the whole brief cache for this book |
+| `Esc` / `F2` | Cancel/close the brief view and return to the document |
+
+The brief is advisory and read-only: it is never inserted into the document.
+While the brief view is active, editing keys, search, and the menu are
+disabled; `Ctrl+L`, help, configuration, and quit still work. Switching files or
+switching to the notes sidecar cancels and clears the temporary view (the cache
+file remains). The chapter title and body are sent to the same endpoint as the
+writing check.
+
 ## File locking
 
 Opening a Nextcloud file creates a sidecar lock next to it:
@@ -564,6 +605,7 @@ Local-file saves back up on every successful local write. Remote saves back up a
 ~/.config/scribe/settings.toml
 ~/.cache/scribe/files/<hash>.odt
 ~/.cache/scribe/files/<hash>.json
+~/.cache/scribe/briefs/<book-name>-<hash>/brief.json
 ```
 
 `credentials.toml` contains the server URL, login name, generated app password, last folder, and last file.

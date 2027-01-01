@@ -1,6 +1,7 @@
 mod ai;
 mod app;
 mod backups;
+mod brief;
 mod config;
 mod editor;
 mod lock;
